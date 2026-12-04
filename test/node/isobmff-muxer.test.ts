@@ -1,4 +1,5 @@
 import { expect, test } from 'vitest';
+import fc from 'fast-check';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Input } from '../../src/input.js';
@@ -1356,13 +1357,17 @@ const readSampleTimings = (bytes: Uint8Array) => {
 			durations.push(...Array<number>(sampleCount).fill(sampleDelta));
 		}
 
-		const ctts = toDataView(findBoxes(bytes, 'ctts')[0]!);
-		const cttsEntryCount = ctts.getUint32(4);
-		const compositionOffsets: number[] = [];
-		for (let i = 0; i < cttsEntryCount; i++) {
-			const sampleCount = ctts.getUint32(8 + 8 * i);
-			const sampleOffset = ctts.getInt32(12 + 8 * i);
-			compositionOffsets.push(...Array<number>(sampleCount).fill(sampleOffset));
+		const cttsBox = findBoxes(bytes, 'ctts')[0];
+		const compositionOffsets: number[] = Array<number>(durations.length).fill(0);
+		if (cttsBox) {
+			const ctts = toDataView(cttsBox);
+			const cttsEntryCount = ctts.getUint32(4);
+			compositionOffsets.length = 0;
+			for (let i = 0; i < cttsEntryCount; i++) {
+				const sampleCount = ctts.getUint32(8 + 8 * i);
+				const sampleOffset = ctts.getInt32(12 + 8 * i);
+				compositionOffsets.push(...Array<number>(sampleCount).fill(sampleOffset));
+			}
 		}
 
 		let decodeTimestamp = 0;
@@ -2004,4 +2009,32 @@ test('HEVC codec string follows the sample entry', async () => {
 	const rereadTrack = await rereadInput.getPrimaryVideoTrack();
 	assert(rereadTrack);
 	expect(await rereadTrack.getCodecParameterString()).toBe(decoderConfig.codec.replace('hev1.', 'hvc1.'));
+});
+
+// Steps of 1/1600 s, so that every timestamp is exact in the track's timescale
+const tick = (x: number) => x / 1600;
+
+test('Decode timeline of audio follows its timestamps, whatever the steps between frames', async () => {
+	const meta = { decoderConfig: { codec: 'opus', numberOfChannels: 2, sampleRate: 48000 } };
+	const formats = [
+		new Mp4OutputFormat(),
+		new Mp4OutputFormat({ fastStart: 'fragmented', minimumFragmentDuration: 0 }),
+	];
+	const steps = fc.array(fc.integer({ min: 1, max: 200 }), { minLength: 2, maxLength: 60 });
+	await fc.assert(fc.asyncProperty(steps, fc.constantFrom(...formats), async (gaps, format) => {
+		const output = new Output({ format, target: new BufferTarget() });
+		const source = new EncodedAudioPacketSource('opus');
+		output.addAudioTrack(source);
+		await output.start();
+		let at = 0;
+		for (const [i, gap] of gaps.entries()) {
+			const packet = new EncodedPacket(new Uint8Array(16), 'key', tick(at), tick(gap));
+			await source.add(packet, i === 0 ? meta : undefined);
+			at += gap;
+		}
+		await output.finalize();
+
+		const samples = readSampleTimings(new Uint8Array(output.target.buffer!));
+		expect(samples.map(x => Math.round(1e6 * x.duration) / 1e6)).toEqual(gaps.map(tick));
+	}), { numRuns: 200 });
 });
